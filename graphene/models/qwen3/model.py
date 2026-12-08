@@ -29,17 +29,15 @@ class Qwen3RotaryEmbedding(nn.Module):
         return torch.cat((-x2, x1), dim=-1)
 
     def forward(self, q, k, position_ids=None):
-        seq_len = q.size(2)
+        bs, _, seq_len, _ = q.size()
 
         if position_ids is None:
-            cos = self.cos_cached[:seq_len].unsqueeze(0).unsqueeze(0)
-            sin = self.sin_cached[:seq_len].unsqueeze(0).unsqueeze(0)
-        else:
-            cos = self.cos_cached[position_ids].unsqueeze(1)
-            sin = self.sin_cached[position_ids].unsqueeze(1)
-
-        cos = cos.to(dtype=q.dtype)
-        sin = sin.to(dtype=q.dtype)
+            position_ids = torch.arange(seq_len, device=q.device).unsqueeze(0).expand(bs, -1)
+        elif position_ids.dim() == 1:
+            position_ids = position_ids.unsqueeze(0).expand(bs, -1)
+        
+        cos = self.cos_cached[position_ids].unsqueeze(1).to(dtype=q.dtype)
+        sin = self.sin_cached[position_ids].unsqueeze(1).to(dtype=q.dtype)
 
         q_embed = (q * cos) + (self.rotate_half(q) * sin)
         k_embed = (k * cos) + (self.rotate_half(k) * sin)
@@ -71,7 +69,11 @@ class Qwen3Attention(nn.Module):
         self.q_norm = Qwen3RMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Qwen3RMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.o_proj = nn.Linear(config.num_attention_heads * config.head_dim, config.hidden_size, bias=False)
-
+        self.use_cache = config.use_cache
+        self.register_buffer("k_cache", torch.empty(4, config.num_key_value_heads, 2048, config.head_dim), persistent=False)
+        self.register_buffer("v_cache", torch.empty(4, config.num_key_value_heads, 2048, config.head_dim), persistent=False)
+        self.cache_pos = 0
+    
     @staticmethod
     def scaled_dot_product_attention(q, k, v, mask=None):
         d_h = q.size(-1)
@@ -81,8 +83,17 @@ class Qwen3Attention(nn.Module):
         attn_weights = F.softmax(attn_scores, dim=-1)
         return attn_weights @ v
 
+    def reset_cache(self):
+        self.cache_pos = 0
+
     def forward(self, x, position_ids=None):
         bs, seq_len, _ = x.size()
+        start_pos = self.cache_pos if self.use_cache else 0
+        end_pos = start_pos + seq_len
+
+        if position_ids is None:
+            position_ids = torch.arange(start_pos, end_pos, device=x.device).unsqueeze(0).expand(bs, -1)
+
         q = self.q_proj(x).view(bs, seq_len, self.n_heads, self.d_h).transpose(1, 2)
         k = self.k_proj(x).view(bs, seq_len, self.n_kv_heads, self.d_h).transpose(1, 2)
         v = self.v_proj(x).view(bs, seq_len, self.n_kv_heads, self.d_h).transpose(1, 2)
@@ -92,18 +103,29 @@ class Qwen3Attention(nn.Module):
 
         q_rope, k_rope = self.rotary_emb(q, k, position_ids=position_ids)
 
+        if self.use_cache:
+            self.k_cache[:bs, :, start_pos:end_pos, :] = k_rope
+            self.v_cache[:bs, :, start_pos:end_pos, :] = v
+            self.cache_pos = end_pos
+            k_all = self.k_cache[:bs, :, :end_pos, :]
+            v_all = self.v_cache[:bs, :, :end_pos, :]
+        else:
+            k_all = k_rope
+            v_all = v
+
+        kv_len = k_all.size(2)
         q = (
             q_rope.transpose(1, 2)
             .reshape(bs, seq_len, self.n_kv_heads, self.group_size, self.d_h)
             .permute(0, 2, 3, 1, 4)
         )
-        k = k_rope.unsqueeze(2)
-        v = v.unsqueeze(2)
+        k = k_all.unsqueeze(2)
+        v = v_all.unsqueeze(2)
 
-        causal_mask = torch.triu(
-            torch.ones((seq_len, seq_len), dtype=torch.bool, device=x.device),
-            diagonal=1,
-        ).view(1, 1, 1, seq_len, seq_len)
+        
+        q_idx = torch.arange(start_pos, end_pos, device=x.device).unsqueeze(1)
+        k_idx = torch.arange(0, kv_len, device=x.device).unsqueeze(0)
+        causal_mask = (k_idx > q_idx).view(1, 1, 1, seq_len, kv_len)
 
         attn = Qwen3Attention.scaled_dot_product_attention(q, k, v, mask=causal_mask)
         attn = (
@@ -147,6 +169,10 @@ class Qwen3Model(nn.Module):
         self.layers = nn.ModuleList([Qwen3DecoderLayer(config) for _ in range(config.num_hidden_layers)])
         self.norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+    def reset_cache(self):
+        for layer in self.layers:
+            layer.self_attn.reset_cache()
+
     def forward(self, x, position_ids=None):
         x = self.embed_tokens(x)
         for layer in self.layers:
@@ -161,6 +187,9 @@ class Qwen3ForCausalLM(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
+    
+    def reset_cache(self):
+        self.model.reset_cache()
 
     def forward(self, x, position_ids=None):
         hidden_states = self.model(x, position_ids=position_ids)
