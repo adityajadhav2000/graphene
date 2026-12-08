@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.qwen3.config import Qwen3Config
+from graphene.models.qwen3.config import Qwen3Config
 
 
 class Qwen3RotaryEmbedding(nn.Module):
