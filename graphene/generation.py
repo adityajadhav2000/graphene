@@ -3,9 +3,6 @@ from graphene.metrics import Metrics
 
 
 def _run_prefill(model, input_ids, attention_mask):
-    if hasattr(model, "reset_cache"):
-        model.reset_cache()
-
     position_ids = (attention_mask.long().cumsum(-1)-1).clamp(min=0)
     logits = model(x=input_ids, position_ids=position_ids)
     first_token = torch.argmax(logits[:,-1,:], dim=-1, keepdim=True)
@@ -25,6 +22,7 @@ def _run_decode(model, generated_ids, attention_mask, next_token):
 
 @torch.inference_mode()
 def generate(model, input_ids, max_new_tokens=20, device="cuda"):
+    #We clone the input_ids and attn mask since we want to add to them without modifying the original input. 
     prompt_ids = input_ids["input_ids"].clone()
     prompt_attention_mask = input_ids["attention_mask"].clone()
     prompt_length = prompt_ids.shape[1]
