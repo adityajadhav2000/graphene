@@ -86,7 +86,7 @@ class Qwen3Attention(nn.Module):
     def reset_cache(self):
         self.cache_pos = 0
 
-    def forward(self, x, position_ids=None):
+    def forward(self, x, position_ids=None, attention_mask=None):
         bs, seq_len, _ = x.size()
         start_pos = self.cache_pos if self.use_cache else 0
         end_pos = start_pos + seq_len
@@ -127,6 +127,11 @@ class Qwen3Attention(nn.Module):
         k_idx = torch.arange(0, kv_len, device=x.device).unsqueeze(0)
         causal_mask = (k_idx > q_idx).view(1, 1, 1, seq_len, kv_len)
 
+        if attention_mask is not None:
+            pad_keys = ~attention_mask.bool().view(bs, 1, 1, 1, kv_len)
+            own_key = (k_idx == q_idx).view(1, 1, 1, seq_len, kv_len)
+            causal_mask = causal_mask | (pad_keys & ~own_key)
+
         attn = Qwen3Attention.scaled_dot_product_attention(q, k, v, mask=causal_mask)
         attn = (
             attn.permute(0, 3, 1, 2, 4)
@@ -156,8 +161,8 @@ class Qwen3DecoderLayer(nn.Module):
         self.input_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def forward(self, x, position_ids=None):
-        x = x + self.self_attn(self.input_layernorm(x), position_ids=position_ids)
+    def forward(self, x, position_ids=None, attention_mask=None):
+        x = x + self.self_attn(self.input_layernorm(x), position_ids=position_ids, attention_mask=attention_mask)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -173,10 +178,10 @@ class Qwen3Model(nn.Module):
         for layer in self.layers:
             layer.self_attn.reset_cache()
 
-    def forward(self, x, position_ids=None):
+    def forward(self, x, position_ids=None, attention_mask=None):
         x = self.embed_tokens(x)
         for layer in self.layers:
-            x = layer(x, position_ids=position_ids)
+            x = layer(x, position_ids=position_ids, attention_mask=attention_mask)
         return self.norm(x)
 
 
@@ -191,6 +196,6 @@ class Qwen3ForCausalLM(nn.Module):
     def reset_cache(self):
         self.model.reset_cache()
 
-    def forward(self, x, position_ids=None):
-        hidden_states = self.model(x, position_ids=position_ids)
+    def forward(self, x, position_ids=None, attention_mask=None):
+        hidden_states = self.model(x, position_ids=position_ids, attention_mask=attention_mask)
         return self.lm_head(hidden_states)

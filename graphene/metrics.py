@@ -8,6 +8,7 @@ class Metrics:
         self.batch_size = batch_size
         self.start_time = None
         self.token_times = []
+        self.token_counts =[]
 
     def _now(self):
         if self.device.type == "cuda":
@@ -18,12 +19,14 @@ class Metrics:
 
     def start(self):
         self.token_times = []
+        self.token_counts = []
         self.start_time = self._now()
 
-    def record_token(self):
+    def record_token(self, num_tokens=None):
         if self.start_time is None:
             raise RuntimeError("Call start() before generation starts")
         self.token_times.append(self._now())
+        self.token_counts.append(self.batch_size if num_tokens else num_tokens)
 
     def summary(self):
         result = {
@@ -52,7 +55,7 @@ class Metrics:
 
             if decode_seconds > 0:
                 result["decode"] = (
-                    self.batch_size * decode_steps / decode_seconds
+                    sum(self.token_counts[1:]) / decode_seconds
                 )
 
         return result
